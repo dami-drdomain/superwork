@@ -281,13 +281,18 @@ class SearchEngine:
         logger.info("加载嵌入模型 %s ...", rag_core.EMBED_MODEL)
         self.embed_model = SentenceTransformer(rag_core.EMBED_MODEL)
         logger.info("加载重排序模型 %s ...", rag_core.RERANK_MODEL)
-        self.reranker = CrossEncoder(rag_core.RERANK_MODEL, max_length=512)
+        # V1.9.0：max_length 512→1024（bge-reranker-v2-m3 支持 8192；1024 覆盖
+        # 「查询+600字 chunk」的典型对长，CPU 速度可控；旧模型下同样兼容不截断）
+        self.reranker = CrossEncoder(rag_core.RERANK_MODEL, max_length=1024)
         self._models_loaded = True
 
     def _connect_chroma(self):
-        """Step4：连接 ChromaDB（PersistentClient）"""
+        """Step4：连接 ChromaDB（PersistentClient）
+        V1.9.0（改造④）：路径跟随 rag_core.DB_SUFFIX——设置 RAG_DB_SUFFIX=v190 时
+        连接 .rag_db_embed_v190（B/W 双库对照）；默认与旧版一致（零回归）。"""
         import chromadb
-        client = chromadb.PersistentClient(path=os.path.join(self.docs_dir, ".rag_db_embed"))
+        client = chromadb.PersistentClient(
+            path=os.path.join(self.docs_dir, ".rag_db_embed" + rag_core.DB_SUFFIX))
         self.collection = client.get_or_create_collection(
             CHROMA_COLLECTION, metadata={"hnsw:space": "cosine"}
         )
@@ -707,6 +712,8 @@ class SearchEngine:
                     "chunk_type": c["meta"].get("chunk_type", ""),
                     "file_type": c["meta"].get("file_type", ""),
                     "file_mtime": c["meta"].get("file_mtime", 0.0),
+                    "heading_path": c["meta"].get("heading_path", ""),   # V1.9.0：章节路径透出
+                    "ocr": c["meta"].get("ocr", ""),                     # V1.9.0：扫描件 OCR 来源标记
                     "vec_sim": round(c["vec_sim"], 4),
                     "rrf_score": round(c["rrf_score"], 4),
                     "rerank_score": round(c.get("rerank_score", 0.0), 4),
@@ -756,8 +763,15 @@ class SearchEngine:
         }
 
     def run_eval(self):
-        """评估框架（10.4）：32项用例，绕过时间过滤；每5个用例GC一次"""
-        hits, top1_hits, latencies, details = 0, 0, [], []
+        """评估框架（10.4）：32项用例，绕过时间过滤；每5个用例GC一次
+
+        V1.9.1 双口径命中报告：
+          hit（严格口径·回归基线）：expected 子串出现在 Top-5 结果的文件名/目录/块文本中；
+          hit_doc（语义口径）：严格未中时，进一步查 Top-5 结果所属文档的全文
+          （ctx 缓存聚合该 source 的全部 chunk 文本）是否含 expected——衡量"是否找对了文档"。
+          动机：OCR 分栏乱序文本与"安全保护要求 vs 安全要求"类措辞变体下，严格子串会
+          误伤质量提升（Top-1 已是正确文档，仅因四个字不连续被判 miss）。"""
+        hits, doc_hits, top1_hits, latencies, details = 0, 0, 0, [], []
         for i, (q, expected) in enumerate(EVAL_CASES):
             t0 = time.time()
             r = self.search(q, top_k=5, time_filter="all", rerank=True, expand_context=False)
@@ -768,10 +782,22 @@ class SearchEngine:
                 or expected in c["text"]
                 for c in res
             )
+            # 语义口径：Top-5 任一结果所属文档的全文（全部 chunks）含关键词
+            doc_hit_file = ""
+            hit_doc = hit
+            if not hit:
+                for c in res:
+                    chunks = self.ctx_by_source.get(c.get("source", "")) or []
+                    if any(expected in (ck.get("text") or "") for ck in chunks):
+                        hit_doc = True
+                        doc_hit_file = c["filename"]
+                        break
             top1 = bool(res) and expected in res[0]["filename"]
             hits += 1 if hit else 0
+            doc_hits += 1 if hit_doc else 0
             top1_hits += 1 if top1 else 0
             details.append({"query": q, "expected": expected, "hit": hit,
+                            "hit_doc": hit_doc, "doc_hit_file": doc_hit_file,
                             "top1": top1, "n_results": len(res),
                             "top1_file": res[0]["filename"] if res else ""})
             if (i + 1) % 5 == 0:
@@ -781,8 +807,10 @@ class SearchEngine:
         return {
             "total": total,
             "hit_rate": round(hits / total, 4),
+            "hit_rate_doc": round(doc_hits / total, 4),   # V1.9.1 语义口径命中率
             "top1_rate": round(top1_hits / total, 4),
             "avg_latency_ms": round(sum(latencies) / len(latencies), 1) if latencies else 0,
-            "missed": [d for d in details if not d["hit"]],
+            "missed": [d for d in details if not d["hit"]],          # 严格口径未中（回归基线）
+            "missed_doc": [d for d in details if not d["hit_doc"]],  # 双口径全未中（真 miss）
             "details": details,
         }

@@ -246,19 +246,20 @@ tr:hover td{background:rgba(79,140,255,.05)}
 <!-- 评估与验证（v5.2.10：原「评估中心」与「验证报告」两页合并为一页） -->
 <div class="page" id="page-eval">
   <h2>评估与验证</h2>
-  <div class="page-desc">检索质量评估（32 项内置用例：命中率 / Top1 直击率 / 延迟）＋ 系统健康验证（性能 / 功能 / 可用性 / 完整性四维，含劣化检测）</div>
+  <div class="page-desc">检索质量评估（32 项内置用例：严格命中率 / 语义文档命中率 / Top1 直击率 / 延迟）＋ 系统健康验证（性能 / 功能 / 可用性 / 完整性四维，含劣化检测）</div>
   <h3 style="margin:16px 2px 10px;font-size:15px;color:#fff">🎯 检索质量评估</h3>
   <div class="card">
     <button onclick="runEval()" id="btn-eval">▶ 运行 32 项评估</button>
     <span class="dim small" id="eval-status" style="margin-left:10px"></span>
   </div>
-  <div class="grid g3 mb">
-    <div class="stat"><div class="label">命中率（阈值≥90%）</div><div class="value" id="e-hit">—</div><div class="bar"><div id="e-hit-bar" style="width:0"></div></div></div>
+  <div class="grid g4 mb">
+    <div class="stat"><div class="label">命中率·严格口径（阈值≥90%）</div><div class="value" id="e-hit">—</div><div class="bar"><div id="e-hit-bar" style="width:0"></div></div></div>
+    <div class="stat"><div class="label">命中率·语义口径（文档全文）</div><div class="value" id="e-hit-doc">—</div><div class="bar"><div id="e-hit-doc-bar" style="width:0;background:linear-gradient(90deg,#4f8cff,#a78bfa)"></div></div></div>
     <div class="stat"><div class="label">Top1 文件名直击率</div><div class="value" id="e-top1">—</div><div class="bar"><div id="e-top1-bar" style="width:0;background:linear-gradient(90deg,#34d399,#4f8cff)"></div></div></div>
     <div class="stat"><div class="label">平均延迟</div><div class="value" id="e-lat">—</div></div>
   </div>
   <div class="card">
-    <table><thead><tr><th style="width:36%">查询用例</th><th>期望关键词</th><th style="width:12%">命中</th><th style="width:12%">Top1直击</th><th>Top1 文件</th></tr></thead>
+    <table><thead><tr><th style="width:36%">查询用例</th><th>期望关键词</th><th style="width:14%">命中（严格/文档）</th><th style="width:10%">Top1直击</th><th>命中文档</th></tr></thead>
     <tbody id="eval-tbody"><tr><td colspan="5" class="dim">尚未运行评估</td></tr></tbody></table>
   </div>
   <h3 style="margin:22px 2px 10px;font-size:15px;color:#fff">🩺 系统健康验证</h3>
@@ -953,18 +954,23 @@ async function runEval(){
   $('eval-status').innerHTML = '<span class="spinner"></span> 评估运行中（约 15-30 秒）...';
   try{
     const ev = await post('/eval');
-    const hitPct = (ev.hit_rate*100), topPct = (ev.top1_rate*100);
+    const hitPct = (ev.hit_rate*100), hitDocPct = ((ev.hit_rate_doc ?? ev.hit_rate)*100), topPct = (ev.top1_rate*100);
     $('e-hit').textContent = hitPct.toFixed(1)+'%';
     $('e-hit-bar').style.width = hitPct+'%';
+    $('e-hit-doc').textContent = hitDocPct.toFixed(1)+'%';
+    $('e-hit-doc-bar').style.width = hitDocPct+'%';
     $('e-top1').textContent = topPct.toFixed(1)+'%';
     $('e-top1-bar').style.width = topPct+'%';
     $('e-lat').innerHTML = Math.round(ev.avg_latency_ms)+'<span class="unit">ms</span>';
-    $('eval-tbody').innerHTML = (ev.details||[]).map(d=>
-      `<tr><td>${esc(d.query)}</td><td class="mono">${esc(d.expected)}</td>
-       <td>${d.hit?'<span class="badge b-ok">命中</span>':'<span class="badge b-bad">未命中</span>'}</td>
+    $('eval-tbody').innerHTML = (ev.details||[]).map(d=>{
+      const hitBadge = d.hit ? '<span class="badge b-ok">命中</span>'
+        : (d.hit_doc ? '<span class="badge b-blue">文档✓</span>' : '<span class="badge b-bad">未命中</span>');
+      const hitFile = d.hit ? (d.top1_file||'—') : (d.doc_hit_file || d.top1_file || '—');
+      return `<tr><td>${esc(d.query)}</td><td class="mono">${esc(d.expected)}</td>
+       <td>${hitBadge}</td>
        <td>${d.top1?'<span class="badge b-ok">✓</span>':'<span class="dim">—</span>'}</td>
-       <td class="small">${esc(d.top1_file)||'—'}</td></tr>`).join('');
-    toast(`评估完成：命中率 ${hitPct.toFixed(1)}%${hitPct>=90?'（达标）':'（低于90%阈值）'}`, hitPct>=90);
+       <td class="small">${esc(hitFile)}</td></tr>`;}).join('');
+    toast(`评估完成：严格命中 ${hitPct.toFixed(1)}%（语义口径 ${hitDocPct.toFixed(1)}%）${hitPct>=90?'（达标）':'（低于90%阈值）'}`, hitPct>=90);
     loadDash();
   }catch(e){ toast('评估失败：'+e, false); }
   $('btn-eval').disabled = false;
@@ -1082,7 +1088,7 @@ function renderFiles(){
     el.textContent = k===key ? (dir>0 ? '▲' : '▼') : '⇅';
   }
   $('files-tbody').innerHTML = rows.map(f=>
-    `<tr><td>${esc(f.file)}</td><td><span class="tag">${f.type}</span></td><td class="mono">${f.size_kb} KB</td><td class="small">${f.mtime}</td><td class="mono">${f.chunks||'—'}</td></tr>`
+    `<tr><td>${esc(f.file)}</td><td><span class="tag">${f.type}${f.ocr?'<span class="badge b-warn" style="margin-left:4px;font-size:10px" title="扫描件，文本由本地 OCR 识别">OCR</span>':''}</span></td><td class="mono">${f.size_kb} KB</td><td class="small">${f.mtime}</td><td class="mono">${f.chunks||'—'}</td></tr>`
   ).join('') || '<tr><td colspan="5" class="dim">docs 目录为空，请放入文档后增量构建</td></tr>';
   $('files-meta').textContent = `共 ${_filesRows.length} 个受支持文档 · 排序：${FILE_SORT_LABEL[key]}${dir>0?'升序':'降序'}`;
 }

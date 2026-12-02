@@ -16,7 +16,7 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from rag_core import (  # noqa: E402
-    DOCS_DIR, BM25_FILE, CHROMA_COLLECTION, tokenize,
+    DOCS_DIR, BM25_FILE, CHROMA_COLLECTION, DB_SUFFIX, tokenize,
 )
 
 
@@ -25,7 +25,8 @@ def build_bm25(docs_dir: str = DOCS_DIR, out_file: str = BM25_FILE, log=print):
     import chromadb
     from rank_bm25 import BM25Okapi
 
-    client = chromadb.PersistentClient(path=os.path.join(docs_dir, ".rag_db_embed"))
+    # V1.9.0（改造④）：路径跟随 DB_SUFFIX（B/W 双库对照；默认后缀为空，行为与旧版一致）
+    client = chromadb.PersistentClient(path=os.path.join(docs_dir, ".rag_db_embed" + DB_SUFFIX))
     collection = client.get_or_create_collection(
         CHROMA_COLLECTION, metadata={"hnsw:space": "cosine"}
     )

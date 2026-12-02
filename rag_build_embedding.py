@@ -342,7 +342,9 @@ def main():
     from sentence_transformers import SentenceTransformer
 
     os.makedirs(args.docs_dir, exist_ok=True)
-    client = chromadb.PersistentClient(path=os.path.join(args.docs_dir, ".rag_db_embed"))
+    # V1.9.0（改造④）：路径跟随 DB_SUFFIX（B/W 双库对照；默认后缀为空，行为与旧版一致）
+    client = chromadb.PersistentClient(
+        path=os.path.join(args.docs_dir, ".rag_db_embed" + rag_core.DB_SUFFIX))
     collection = client.get_or_create_collection(
         CHROMA_COLLECTION, metadata={"hnsw:space": "cosine"}
     )

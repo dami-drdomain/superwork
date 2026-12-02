@@ -847,11 +847,19 @@ def build_messages(params: dict, materials: list, outline: str = "") -> list:
         for i, m in enumerate(materials, 1):
             # V1.8.5：素材行带「更新」日期，模型据此判断新旧
             upd = (m.get("updated") or "").strip()
-            tag = f"[素材{i}｜来源：{m['source']}" + (f"｜更新：{upd}" if upd else "") + "]"
+            tag = f"[素材{i}｜来源：{m['source']}" + (f"｜更新：{upd}" if upd else "")
+            # V1.9.0：章节路径（面包屑）与扫描件 OCR 标注
+            hp = (m.get("heading_path") or "").strip()
+            if hp:
+                tag += f"｜章节：{hp[:40]}"
+            if (m.get("ocr") or "") == "true":
+                tag += "｜OCR识别"
+            tag += "]"
             parts.append(f"{tag}\n{m['text']}")
         mat_block = ("\n\n【知识库素材】（来自超脑知识库检索的事实参考，请甄别时效性与适用性；"
                      "同一知识点存在多个版本或多处表述时，优先采用「更新」日期较新的素材；"
                      "数据冲突时以较新者为准，并在文中自然注明「截至YYYY年MM月」；"
+                     "标注「OCR识别」的素材为扫描件识别文本，关键数字与名称请谨慎复核；"
                      "未覆盖的内容基于常识合理撰写，不得虚构素材中不存在的数据）\n\n"
                      + "\n\n".join(parts))
     atts = params.get("attachments") or []
@@ -1019,7 +1027,9 @@ def _extract_materials(search_result: dict, top_n: int) -> list:
                        else str(c.get("build_date") or ""))
             mats.append({"source": c.get("source", ""), "text": text[:1500],
                          "filename": c.get("filename", ""), "score": c.get("rerank_score", 0),
-                         "updated": updated})
+                         "updated": updated,
+                         "heading_path": c.get("heading_path", ""),   # V1.9.0：章节路径（面包屑）
+                         "ocr": c.get("ocr", "")})                    # V1.9.0：扫描件 OCR 标记
     return mats
 
 

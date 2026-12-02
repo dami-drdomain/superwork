@@ -45,7 +45,7 @@ build_state = {"running": False}   # v4.8.1：构建运行标志。进度端点�
                                     # 绝不触碰锁本身（旧实现误 release 了构建线程持有的锁，
                                     # 曾导致两个构建并发争写数据库）
 
-app = FastAPI(title="超脑工作搭子 SuperWork", version="V1.8.5")
+app = FastAPI(title="超脑工作搭子 SuperWork", version="V1.9.1")
 
 
 # ---------- 请求模型 ----------
@@ -229,20 +229,26 @@ def api_files():
     out = []
     if engine is not None:
         chunk_map = {}
+        ocr_map = {}   # V1.9.0（改造③）：扫描件 OCR 来源标记（该文件任一 chunk 命中即标记）
         for src, chunks in engine.ctx_by_source.items():
             chunk_map[src] = len(chunks)
+            if any(c.get("ocr") == "true" for c in chunks):
+                ocr_map[src] = True
     else:
-        chunk_map = {}
+        chunk_map, ocr_map = {}, {}
     for rel in scan_files(DOCS_DIR):
         full = os.path.join(DOCS_DIR, rel)
         try:
             stat = os.stat(full)
-            out.append({
+            item = {
                 "file": rel, "type": os.path.splitext(rel)[1].lower().lstrip("."),
                 "size_kb": round(stat.st_size / 1024, 1),
                 "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(stat.st_mtime)),
                 "chunks": chunk_map.get(rel, 0),
-            })
+            }
+            if ocr_map.get(rel):
+                item["ocr"] = True     # V1.9.0：前端文档库显示「PDF(扫描件·OCR)」
+            out.append(item)
         except OSError:
             continue
     return {"files": out, "total": len(out)}

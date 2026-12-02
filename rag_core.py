@@ -29,7 +29,10 @@ def _docs_dir():
     return d if d else os.path.join(KB_ROOT, "docs")
 
 DOCS_DIR = _docs_dir()
-DB_DIR = os.path.join(DOCS_DIR, ".rag_db_embed")          # ChromaDB 存储路径（4.2）
+# V1.9.0（改造④）：DB 后缀机制——设置环境变量 RAG_DB_SUFFIX=v190 时所有索引/状态
+# 路径切换到 .rag_db_embed_v190/（B/W 双库对照）；不设置时行为与旧版完全一致（零回归）
+DB_SUFFIX = os.environ.get("RAG_DB_SUFFIX", "").strip()
+DB_DIR = os.path.join(DOCS_DIR, ".rag_db_embed" + DB_SUFFIX)   # ChromaDB 存储路径（4.2）
 STATE_FILE = os.path.join(DB_DIR, ".rag_state_embed.json")  # 构建状态文件（12.2）
 BM25_FILE = os.path.join(DB_DIR, "bm25_index.pkl")          # BM25 索引（5.2）
 TEXT_CACHE_FILE = os.path.join(DB_DIR, ".rag_text_cache.json")  # 全文本缓存（11.1）
@@ -39,6 +42,9 @@ VERIFY_SNAPSHOT_FILE = os.path.join(DB_DIR, ".rag_verify_snapshot.json")  # 验�
 CHROMA_COLLECTION = "wps_docs"          # 集合名称（4.2）
 LOCAL_MODEL_DIR = os.path.join(KB_ROOT, "models")  # 本地模型目录（13.3 离线拷贝模式）
 MODEL_CONFIG_FILE = os.path.join(KB_ROOT, "models_config.json")  # 模型配置文件（App配置界面读写）
+# V1.9.0：默认模型保持 bge-base-zh-v1.5（8GB CPU 机器全量重编码 bge-m3 实测约 59 小时，
+# 不作默认值强制升级）；bge-m3 / bge-reranker-v2-m3 模型已下载至 models/，在「模型配置」页
+# 切换后按提示全量重建即可启用（目标环境为更强的 Windows 云电脑时推荐切换）。
 DEFAULT_EMBED_MODEL = "BAAI/bge-base-zh-v1.5"
 DEFAULT_RERANK_MODEL = "BAAI/bge-reranker-base"
 
@@ -80,8 +86,12 @@ def reload_model_config() -> dict:
     """
     global EMBED_MODEL, RERANK_MODEL
     cfg = load_model_config()
-    embed = cfg.get("embed_model") or os.environ.get("RAG_EMBED_MODEL") or DEFAULT_EMBED_MODEL
-    rerank = cfg.get("reranker_model") or os.environ.get("RAG_RERANK_MODEL") or DEFAULT_RERANK_MODEL
+    # V1.9.0：RAG_EMBED_MODEL_FORCE / RAG_RERANK_MODEL_FORCE 为最高优先级（B/W 对照专用，
+    # 不设置时优先级链与旧版一致：models_config > RAG_EMBED_MODEL > 默认，零回归）
+    embed = (os.environ.get("RAG_EMBED_MODEL_FORCE")
+             or cfg.get("embed_model") or os.environ.get("RAG_EMBED_MODEL") or DEFAULT_EMBED_MODEL)
+    rerank = (os.environ.get("RAG_RERANK_MODEL_FORCE")
+              or cfg.get("reranker_model") or os.environ.get("RAG_RERANK_MODEL") or DEFAULT_RERANK_MODEL)
     EMBED_MODEL = _resolve_model(embed)
     RERANK_MODEL = _resolve_model(rerank)
     return {"embed_model": EMBED_MODEL, "reranker_model": RERANK_MODEL,
@@ -91,7 +101,7 @@ def reload_model_config() -> dict:
 EMBED_MODEL = DEFAULT_EMBED_MODEL    # 嵌入模型（4.1，将被 reload_model_config 按配置覆盖）
 RERANK_MODEL = DEFAULT_RERANK_MODEL  # 重排序模型（6.4）
 reload_model_config()                # import 时立即应用一次当前配置
-VECTOR_DIM = 768                          # 向量维度
+VECTOR_DIM = 1024                         # 向量维度（V1.9.0：bge-m3 为 1024 维；Chroma 按实际写入自动推断）
 EMBED_BATCH_SIZE = 64                     # 编码批处理大小
 CHROMA_WRITE_BATCH = 500                  # 向量分批写入（4.3）
 
@@ -102,6 +112,8 @@ MAX_FILE_SIZE_PPT = 200 * 1024 * 1024  # v5.3.4 100MB → V1.7.1 放宽到 200MB
 # 过小上限会造成大 PPT 无法收集入库的误伤
 MAX_TEXT_CHARS = 500_000              # 单文件最大文本 50万字符
 PDF_MAX_PAGES = 50                    # PDF 前 50 页
+OCR_MAX_PAGES = 50                    # V1.9.0（改造③）：扫描件 OCR 识别页数上限
+OCR_RENDER_SCALE = 2.0                # V1.9.0：pypdfium2 渲染倍率（2.0≈144DPI；大字号扫描件可降至 1.5 提速）
 EXCEL_MAX_ROWS = 300                  # Excel 每表 300 行
 
 # ---------- 分块参数（3.1 / 速查表） ----------
@@ -349,13 +361,60 @@ def extract_docx(path: str) -> str:
 
 
 def extract_pdf(path: str) -> str:
-    """PDF：逐页提取文本（前 50 页）"""
+    """PDF：逐页提取文本（前 50 页）
+
+    V1.9.0（改造③）：文字层提取结果过短（每页平均 < 10 字符）判定为扫描件，
+    自动走 RapidOCR 本地识别兜底（pypdfium2 渲染页面 → onnxruntime 推理，全程离线）。
+    OCR 文本以哨兵行开头，build_chunks_for_file 据此写入 metadata["ocr"]。
+    """
     import pdfplumber
     out = []
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages[:PDF_MAX_PAGES]:
             out.append(page.extract_text() or "")
-    return "\n\n".join(out)
+    text = "\n\n".join(out)
+    # V1.9.0：扫描件判定（文字层极薄 → OCR 兜底）
+    n_pages = len(pdf.pages)
+    if n_pages >= 1 and len(text.strip()) < max(MIN_FILE_TEXT, n_pages * 10):
+        logger.info("检测到扫描件（文字层不足），尝试 OCR 识别: %s", path)
+        ocr_text = _ocr_pdf(path)
+        if len(ocr_text.strip()) >= MIN_FILE_TEXT:
+            return OCR_SENTINEL + "\n" + ocr_text
+        # OCR 也失败 → 返回原文字层（走原有门闸逻辑，行为同旧版）
+    return text
+
+
+# V1.9.0（改造③）：OCR 哨兵行——提取子进程→构建主进程传递"本文件走了 OCR"标记
+OCR_SENTINEL = "__SUPERWORK_OCR__"
+
+_OCR_ENGINE = None   # 惰性单例（首次调用加载 RapidOCR，约 2-4 秒）
+
+
+def _ocr_pdf(path: str) -> str:
+    """V1.9.0（改造③）：扫描件 PDF 本地 OCR——pypdfium2 渲染页面 → RapidOCR 识别（离线）。
+
+    性能与限制：约 1-2 秒/页（CPU）；前 OCR_MAX_PAGES 页参与识别；识别失败返回空串（走原门闸）。
+    """
+    try:
+        import numpy as np            # V1.9.0：局部导入（仅 OCR 路径需要，模块级不加重依赖）
+        import pypdfium2 as pdfium
+        global _OCR_ENGINE
+        if _OCR_ENGINE is None:
+            from rapidocr_onnxruntime import RapidOCR
+            _OCR_ENGINE = RapidOCR()
+        pdf = pdfium.PdfDocument(path)
+        texts = []
+        for i in range(min(len(pdf), OCR_MAX_PAGES)):
+            bitmap = pdf[i].render(scale=OCR_RENDER_SCALE)     # 2.0 ≈ 144DPI，中文小字号清晰度与速度平衡
+            img = bitmap.to_pil()
+            result, _ = _OCR_ENGINE(np.asarray(img))
+            if result:
+                texts.append("\n".join(line[1] for line in result))
+        pdf.close()
+        return "\n\n".join(texts)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("OCR 识别失败（%s）: %s", path, e)
+        return ""
 
 
 def extract_xlsx(path: str) -> str:
@@ -530,9 +589,42 @@ def extract_file_safe(path: str):
 # ============================================================
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？!?；;])")
 _HEADING_RE = re.compile(
-    r"^(#{1,6}\s|第[一二三四五六七八九十百千\d]+[章节条部分篇]|[一二三四五六七八九十]+、|\d+(\.\d+)*[、.\s])"
+    r"^(#{1,6}\s|第[一二三四五六七八九十百千\d]+[章节条部分篇]|[一二三四五六七八九十]+、|"
+    r"[（(][一二三四五六七八九十]+[)）]|\d+(\.\d+)*[、.\s])"
 )
 _LIST_RE = re.compile(r"^\s*([-*•·]|\d+[.、）)]|[（(]\d+[)）]|[a-zA-Z][.、)])")
+
+# V1.9.0（改造②）：标题层级判定——面包屑状态机据此维护 H1/H2 栈
+_RE_H_MD = re.compile(r"^(#{1,6})\s")                                       # Markdown #
+_RE_H_CHAPTER = re.compile(r"^第[一二三四五六七八九十百千\d]+[章篇部]")      # 第一章/第X篇/第X部分
+_RE_H_SECTION = re.compile(r"^第[一二三四五六七八九十百千\d]+[节条]")        # 第一节/第X条
+_RE_H_CN1 = re.compile(r"^[一二三四五六七八九十]+、")                        # 一、
+_RE_H_CN2 = re.compile(r"^[（(][一二三四五六七八九十]+[)）]")               # （一）
+_RE_H_NUM2 = re.compile(r"^\d+[、.\s]")                                     # 1. / 1、
+_RE_H_NUM3 = re.compile(r"^\d+\.\d+")                                       # 1.1 / 1.1.1
+
+
+def heading_level(heading_text: str):
+    """V1.9.0：标题块层级推断——1=H1（章级）/ 2=H2（节级）/ None=弱层级（如短行冒号结尾，不入面包屑）"""
+    first = heading_text.strip().split("\n")[0].strip()
+    m = _RE_H_MD.match(first)
+    if m:
+        n = len(m.group(1))
+        return 1 if n == 1 else 2
+    if _RE_H_CHAPTER.match(first):
+        return 1
+    if _RE_H_SECTION.match(first) or _RE_H_CN2.match(first) or _RE_H_NUM3.match(first):
+        return 2
+    if _RE_H_CN1.match(first):
+        return 1
+    if _RE_H_NUM2.match(first) and len(first) < 20:
+        return 2
+    return None
+
+
+def _clean_heading(raw: str) -> str:
+    """V1.9.0：面包屑标题清洗——剥离 Markdown # 前缀，docx/pdf 场景标题无符号不受影响"""
+    return raw.lstrip("#").strip()
 
 
 def _classify_block(block: str) -> str:
@@ -624,8 +716,15 @@ def chunk_text(text: str):
             classified.extend(_split_oversize(block, btype))
 
     # 过小块合并到上一块（3.3）
+    # V1.9.0（改造②）：heading 块独立保留、不并入前块——标题是结构信号，
+    # 面包屑状态机需按顺序看到标题序列（标题+短正文随后续合并仍会形成 heading
+    # 混合块，其类型为 heading，状态机取首行判定层级，同样有效）；
+    # 非 heading 的短块合并逻辑不变。
     merged = []
     for piece, btype in classified:
+        if btype == "heading":
+            merged.append((piece, btype))
+            continue
         if merged and len(piece.strip()) < MIN_LEN:
             prev_text, prev_type = merged[-1]
             merged[-1] = (prev_text + "\n" + piece, prev_type)
@@ -638,7 +737,19 @@ def chunk_text(text: str):
 
 
 def build_chunks_for_file(rel_path: str, text: str, mtime: float, build_date: str):
-    """对单个文件文本执行分块并附加元数据（3.4 Chunk 元数据结构）"""
+    """对单个文件文本执行分块并附加元数据（3.4 Chunk 元数据结构）
+
+    V1.9.0 改造②：标题面包屑——遍历分块序列时维护 H1/H2 栈（遇 heading 更新层级并清下级），
+    为每个 chunk 生成 heading_path metadata 并在文本前拼接「文档名 > H1 > H2」前缀行，
+    使向量编码携带位置语义（零 LLM 成本的 Contextual Retrieval 近似）。
+    V1.9.0 改造③：OCR 哨兵——_ocr_pdf 产出的文本以 __SUPERWORK_OCR__ 哨兵行开头，
+    在此剥离并转 metadata["ocr"]="true"（跨进程传递 OCR 标记）。
+    """
+    # OCR 哨兵检测（改造③）
+    ocr_flag = text.startswith(OCR_SENTINEL)
+    if ocr_flag:
+        text = text[len(OCR_SENTINEL):].lstrip("\n")
+
     text = _clean_noise_text(text)
     if len(text) < MIN_FILE_TEXT:
         return []
@@ -656,20 +767,41 @@ def build_chunks_for_file(rel_path: str, text: str, mtime: float, build_date: st
     filename = parts[-1]
     file_type = os.path.splitext(filename)[1].lower().lstrip(".")
     chunks = []
+    h1, h2 = "", ""                    # V1.9.0：面包屑 H1/H2 栈
+    fname_stem = os.path.splitext(filename)[0][:24]
     for idx, (piece, btype) in enumerate(pieces):
+        # V1.9.0（改造②）：遇标题块先更新状态机（heading 自身携带其上层的路径）
+        if btype == "heading":
+            lvl = heading_level(piece)
+            if lvl == 1:
+                h1, h2 = _clean_heading(piece.strip().split("\n")[0][:24]), ""
+            elif lvl == 2:
+                h2 = _clean_heading(piece.strip().split("\n")[0][:24])
+                if not h1:             # 无 H1 时该标题自身作为 H1（部分文档一、二、之后直接（一））
+                    h1, h2 = h2, ""
+        # 面包屑：文档名 > H1 > H2（无标题结构时仅文档名）
+        crumbs = [c for c in (fname_stem, h1, h2) if c]
+        heading_path = " > ".join(c for c in (h1, h2) if c)
+        breadcrumb = " > ".join(crumbs) if len(crumbs) > 1 else ""
+        chunk_text_full = (f"【{breadcrumb}】\n{piece}" if breadcrumb else piece)
+        meta = {
+            "source": rel_path,
+            "chunk_idx": idx,
+            "chunk_type": btype,
+            "file_type": file_type,
+            "top_dir": top_dir,
+            "filename": filename,
+            "build_date": build_date,
+            "file_mtime": float(mtime),
+        }
+        if heading_path:
+            meta["heading_path"] = heading_path    # V1.9.0：纯标题路径（不含文档名），供素材行标注
+        if ocr_flag:
+            meta["ocr"] = "true"                   # V1.9.0：扫描件 OCR 来源标记
         chunks.append({
             "id": hashlib.md5(f"{rel_path}_c{idx}".encode("utf-8")).hexdigest()[:16],  # 4.3 ID生成策略
-            "text": piece,
-            "metadata": {
-                "source": rel_path,
-                "chunk_idx": idx,
-                "chunk_type": btype,
-                "file_type": file_type,
-                "top_dir": top_dir,
-                "filename": filename,
-                "build_date": build_date,
-                "file_mtime": float(mtime),
-            },
+            "text": chunk_text_full,
+            "metadata": meta,
         })
     return chunks
 

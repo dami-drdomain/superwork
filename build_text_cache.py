@@ -24,6 +24,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import rag_core  # V1.9.0：OCR 哨兵常量引用
 from rag_core import (  # noqa: E402
     DOCS_DIR, TEXT_CACHE_FILE, scan_files, extract_file, _clean_noise_text,
     _readable_ratio,
@@ -62,6 +63,9 @@ def build_cache(docs_dir: str = DOCS_DIR):
             kept += 1
             continue
         text = extract_file(full) or ""
+        # V1.9.0：剥离 OCR 哨兵行（扫描件识别文本正常进缓存，全文检索可命中）
+        if text.startswith(rag_core.OCR_SENTINEL):
+            text = text[len(rag_core.OCR_SENTINEL):].lstrip("\n")
         text = _clean_noise_text(text)[:MAX_CACHE_CHARS]
         # v5.2.9：乱码门闸（与入库侧 rag_core.build_chunks_for_file 一致）——
         # 解析失败回退读到二进制乱码的文本不进缓存，避免「全文检索」命中后展示乱码片段
