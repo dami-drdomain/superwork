@@ -234,7 +234,3 @@ crontab -e
 | Auto-collection config | `autocollect_config.json` (or the Auto Collection page; channel directories in `rag_autocollect.py` → `APP_CHANNELS`) |
 | Service port | environment variable `RAG_SERVER_PORT` (default 18800) |
 | Document directory | environment variable `RAG_DOCS_DIR` (default `rag-kb/docs`) |
-
-> AI-generated
-
-> AI生成

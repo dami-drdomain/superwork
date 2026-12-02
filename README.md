@@ -149,5 +149,3 @@ As the copyright holder, the author retains the right to offer alternative comme
 ## Author
 
 **Dami (大米)** — building agent/RAG products for government and enterprise scenarios.
-
-> AI生成

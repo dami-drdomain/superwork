@@ -34,5 +34,3 @@ Retrieval models (loaded locally, offline) and the LLM API endpoint for writing 
 Open-source repository: https://github.com/dami-drdomain/superwork
 
 See [USER_GUIDE_EN.md](USER_GUIDE_EN.md) for the full English user guide, or [使用说明.md](使用说明.md) for the original Chinese version.
-
-> AI生成
